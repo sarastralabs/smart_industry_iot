@@ -1,0 +1,16 @@
+path: C:\Sarastra\project_bundle\vision\dataset_core
+train: train/images
+val: valid/images
+test: test/images
+nc: 10
+names:
+- Hardhat
+- NO-Hardhat
+- Safety Vest
+- NO-Safety Vest
+- Mask
+- NO-Mask
+- Gloves
+- Person
+- machinery
+- Fall-Detected

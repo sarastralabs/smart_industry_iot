@@ -1,0 +1,32 @@
+path: C:\Sarastra\project_bundle\vision\dataset
+train: train/images
+val: valid/images
+test: test/images
+nc: 26
+names:
+- Excavator
+- Gloves
+- Hardhat
+- Ladder
+- Mask
+- NO-Hardhat
+- NO-Mask
+- NO-Safety Vest
+- Person
+- SUV
+- Safety Cone
+- Safety Vest
+- bus
+- dump truck
+- fire hydrant
+- machinery
+- mini-van
+- sedan
+- semi
+- trailer
+- truck and trailer
+- truck
+- van
+- vehicle
+- wheel loader
+- Fall-Detected
