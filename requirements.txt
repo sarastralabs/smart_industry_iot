@@ -1,0 +1,22 @@
+# Core Backend Dependencies
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.5.0
+requests>=2.31.0
+
+# MQTT Support (2.x API)
+fastapi-mqtt>=2.2.0
+paho-mqtt>=2.1.0
+
+# AI/ML Dependencies
+torch>=2.0.0
+numpy>=1.24.0
+scikit-learn>=1.3.0
+
+# Vision Dependencies (optional — only needed for real camera mode)
+# opencv-python>=4.8.0
+# ultralytics>=8.0.0
+# Pillow>=10.0.0
+
+# Optional but recommended
+# matplotlib>=3.8.0

@@ -1,17 +1,8 @@
 """
 Smart Industrial Worker Safety Hazard Detection System — Backend
 
-Responsibilities (per SRS 3.1):
-  - Receive sensor data from ESP32 over MQTT, store it
-  - Receive detection events from the vision pipeline via REST, store them
-  - Serve data to the dashboard via REST
-  - Run LSTM risk checks and push alerts back to the ESP32 over MQTT
-
 Run with:
-  pip install fastapi uvicorn fastapi-mqtt pydantic torch numpy requests
   python -m uvicorn backend_main:app --reload --host 0.0.0.0 --port 8000
-
-Use http://127.0.0.1:8000 from clients on this machine (localhost may hit another app).
 """
 
 import asyncio
@@ -23,9 +14,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from fastapi_mqtt import FastMQTT, MQTTConfig
+
+# fastapi-mqtt is optional — system works fine without an MQTT broker
+_MQTT_ENABLED = False
+fast_mqtt = None
+try:
+    from fastapi_mqtt import FastMQTT, MQTTConfig
+    _MQTT_ENABLED = True
+except ImportError:
+    pass
 
 # ---------------- Config ----------------
 MQTT_BROKER_HOST = "localhost"
@@ -36,7 +36,7 @@ TOPIC_ALERT = "factory/alerts/node1"
 DB_PATH = "safety_system.db"
 
 RISK_SCORE_ALERT_THRESHOLD = 0.7
-RISK_POLL_SECONDS = 15  # periodic LSTM re-score interval
+RISK_POLL_SECONDS = 15
 
 VISION_DIR = Path(__file__).resolve().parent.parent / "vision"
 LSTM_WEIGHTS = VISION_DIR / "risk_lstm.pt"
@@ -45,14 +45,43 @@ LSTM_WEIGHTS = VISION_DIR / "risk_lstm.pt"
 if str(VISION_DIR) not in sys.path:
     sys.path.insert(0, str(VISION_DIR))
 
-mqtt_config = MQTTConfig(host=MQTT_BROKER_HOST, port=MQTT_BROKER_PORT)
-fast_mqtt = FastMQTT(config=mqtt_config)
+if _MQTT_ENABLED:
+    mqtt_config = MQTTConfig(host=MQTT_BROKER_HOST, port=MQTT_BROKER_PORT)
+    fast_mqtt = FastMQTT(config=mqtt_config)
 
 _risk_model = None
 _risk_task: Optional[asyncio.Task] = None
 
 
-# ---------------- DB setup ----------------
+# ── WebSocket manager ─────────────────────────────────────────────────────
+class ConnectionManager:
+    def __init__(self):
+        self.active: list[WebSocket] = []
+
+    async def connect(self, ws: WebSocket):
+        await ws.accept()
+        self.active.append(ws)
+
+    def disconnect(self, ws: WebSocket):
+        if ws in self.active:
+            self.active.remove(ws)
+
+    async def broadcast(self, message: dict):
+        data = json.dumps(message)
+        dead = []
+        for ws in self.active:
+            try:
+                await ws.send_text(data)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.active.remove(ws)
+
+
+ws_manager = ConnectionManager()
+
+
+# ── DB ────────────────────────────────────────────────────────────────────
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -70,14 +99,12 @@ def init_db():
             humidity_pct REAL,
             received_at TEXT
         );
-
         CREATE TABLE IF NOT EXISTS detections (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             violation_type TEXT,
             confidence REAL,
             received_at TEXT
         );
-
         CREATE TABLE IF NOT EXISTS alerts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             reason TEXT,
@@ -89,14 +116,13 @@ def init_db():
     conn.close()
 
 
-# ---------------- Request/response models ----------------
+# ── Pydantic models ───────────────────────────────────────────────────────
 class DetectionIn(BaseModel):
-    violation_type: str    # e.g. "no_helmet", "no_vest", "fall", "restricted_zone", "proximity"
+    violation_type: str
     confidence: float
 
 
 class SensorIn(BaseModel):
-    """Same JSON shape the ESP32 / simulate_sensors.py publish."""
     node_id: str = "node1"
     gas_raw: int
     temperature_c: float
@@ -131,17 +157,16 @@ class RiskOut(BaseModel):
     n_detections: int
 
 
-# ---------------- LSTM risk helpers ----------------
+# ── LSTM helpers ──────────────────────────────────────────────────────────
 def load_risk_model():
     global _risk_model
     if _risk_model is not None:
         return _risk_model
     if not LSTM_WEIGHTS.exists():
-        print(f"LSTM weights not found at {LSTM_WEIGHTS} — risk scoring disabled until trained")
+        print(f"LSTM weights not found at {LSTM_WEIGHTS} — risk scoring disabled")
         return None
     import torch
     from train_risk_lstm import RiskLSTM
-
     model = RiskLSTM()
     model.load_state_dict(torch.load(LSTM_WEIGHTS, map_location="cpu"))
     model.eval()
@@ -155,7 +180,6 @@ def _rows_to_dicts(rows):
 
 
 def compute_risk_score() -> tuple[float, int, int]:
-    """Build SEQ_LEN feature window from DB and run LSTM. Returns (score, n_sensors, n_dets)."""
     from live_risk_score import SEQ_LEN, build_sequence
     from train_risk_lstm import predict_risk
 
@@ -164,19 +188,14 @@ def compute_risk_score() -> tuple[float, int, int]:
         raise RuntimeError("LSTM model not loaded")
 
     conn = get_db()
-    sensors = _rows_to_dicts(
-        conn.execute(
-            "SELECT node_id, gas_raw, temperature_c, humidity_pct, received_at "
-            "FROM sensor_readings ORDER BY id DESC LIMIT ?",
-            (SEQ_LEN,),
-        ).fetchall()
-    )
-    detections = _rows_to_dicts(
-        conn.execute(
-            "SELECT violation_type, confidence, received_at "
-            "FROM detections ORDER BY id DESC LIMIT 50"
-        ).fetchall()
-    )
+    sensors = _rows_to_dicts(conn.execute(
+        "SELECT node_id, gas_raw, temperature_c, humidity_pct, received_at "
+        "FROM sensor_readings ORDER BY id DESC LIMIT ?", (SEQ_LEN,)
+    ).fetchall())
+    detections = _rows_to_dicts(conn.execute(
+        "SELECT violation_type, confidence, received_at "
+        "FROM detections ORDER BY id DESC LIMIT 50"
+    ).fetchall())
     conn.close()
 
     seq = build_sequence(sensors, detections, SEQ_LEN)
@@ -192,6 +211,17 @@ async def evaluate_risk_and_maybe_alert(source: str = "periodic"):
         return None
 
     print(f"LSTM risk={score:.3f} (sensors={n_s}, detections={n_d}, source={source})")
+    await ws_manager.broadcast({
+        "type": "risk",
+        "data": {
+            "risk_score":   score,
+            "alert":        score > RISK_SCORE_ALERT_THRESHOLD,
+            "n_sensors":    n_s,
+            "n_detections": n_d,
+            "source":       source,
+        }
+    })
+
     if score > RISK_SCORE_ALERT_THRESHOLD:
         await trigger_alert(reason=f"lstm risk {score:.2f} ({source})", risk_score=score)
     return score
@@ -203,48 +233,10 @@ async def risk_polling_loop():
         await evaluate_risk_and_maybe_alert(source="periodic")
 
 
-# ---------------- App lifecycle ----------------
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global _risk_task
-    init_db()
-    load_risk_model()
-    app.state.mqtt_ready = False
-    try:
-        await fast_mqtt.mqtt_startup()
-        app.state.mqtt_ready = True
-        print("MQTT connected")
-    except Exception as exc:
-        print(f"MQTT unavailable ({exc}); REST API running without MQTT")
-
-    _risk_task = asyncio.create_task(risk_polling_loop())
-    yield
-
-    if _risk_task is not None:
-        _risk_task.cancel()
-        try:
-            await _risk_task
-        except asyncio.CancelledError:
-            pass
-    if getattr(app.state, "mqtt_ready", False):
-        try:
-            await fast_mqtt.mqtt_shutdown()
-        except Exception:
-            pass
-
-
-app = FastAPI(title="Safety System Backend", lifespan=lifespan)
-
-
-# ---------------- MQTT handlers ----------------
-@fast_mqtt.on_connect()
-def on_mqtt_connect(client, flags, rc, properties):
-    client.subscribe(TOPIC_SENSOR_DATA)
-    print(f"MQTT connected, subscribed to {TOPIC_SENSOR_DATA}")
-
-
-async def store_sensor_reading(data: dict, source: str = "mqtt_sensor"):
-    """Shared path for MQTT and POST /sensors — store then LSTM-score."""
+# ── Store helpers ─────────────────────────────────────────────────────────
+async def store_sensor_reading(data: dict, source: str = "http_sensor"):
+    """Shared path for MQTT and POST /sensors — store then broadcast."""
+    received_at = datetime.utcnow().isoformat()
     conn = get_db()
     conn.execute(
         "INSERT INTO sensor_readings (node_id, gas_raw, temperature_c, humidity_pct, received_at) "
@@ -254,25 +246,23 @@ async def store_sensor_reading(data: dict, source: str = "mqtt_sensor"):
             data.get("gas_raw"),
             data.get("temperature_c"),
             data.get("humidity_pct"),
-            datetime.utcnow().isoformat(),
+            received_at,
         ),
     )
     conn.commit()
     conn.close()
+
+    await ws_manager.broadcast({
+        "type": "sensor",
+        "data": {
+            "node_id":       data.get("node_id", "node1"),
+            "gas_raw":       data.get("gas_raw"),
+            "temperature_c": data.get("temperature_c"),
+            "humidity_pct":  data.get("humidity_pct"),
+            "received_at":   received_at,
+        }
+    })
     await evaluate_risk_and_maybe_alert(source=source)
-
-
-@fast_mqtt.on_message()
-async def on_mqtt_message(client, topic, payload, qos, properties):
-    if topic != TOPIC_SENSOR_DATA:
-        return
-    try:
-        data = json.loads(payload.decode())
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        print("Failed to parse MQTT payload:", payload)
-        return
-
-    await store_sensor_reading(data, source="mqtt_sensor")
 
 
 async def trigger_alert(reason: str, risk_score: float):
@@ -283,39 +273,123 @@ async def trigger_alert(reason: str, risk_score: float):
     )
     conn.commit()
     conn.close()
-    try:
-        fast_mqtt.publish(TOPIC_ALERT, "ALERT")
-    except Exception as exc:
-        print(f"ALERT stored but MQTT publish skipped: {exc}")
+
+    if fast_mqtt is not None:
+        try:
+            fast_mqtt.publish(TOPIC_ALERT, "ALERT")
+        except Exception as exc:
+            print(f"ALERT stored but MQTT publish skipped: {exc}")
+
     print(f"ALERT triggered: {reason} (risk={risk_score})")
+    await ws_manager.broadcast({
+        "type": "alert",
+        "data": {
+            "reason":       reason,
+            "risk_score":   risk_score,
+            "triggered_at": datetime.utcnow().isoformat(),
+        }
+    })
 
 
-# ---------------- REST endpoints ----------------
-@app.post("/detections")
-async def post_detection(detection: DetectionIn):
-    """Called by the vision pipeline on each YOLO detection."""
-    conn = get_db()
-    conn.execute(
-        "INSERT INTO detections (violation_type, confidence, received_at) VALUES (?, ?, ?)",
-        (detection.violation_type, detection.confidence, datetime.utcnow().isoformat()),
-    )
-    conn.commit()
-    conn.close()
+# ── App lifecycle ─────────────────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _risk_task
+    init_db()
+    load_risk_model()
+    app.state.mqtt_ready = False
 
-    # Immediate re-score when a fall arrives; periodic loop covers the rest
-    if detection.violation_type == "fall" and detection.confidence > 0.5:
-        await evaluate_risk_and_maybe_alert(source="fall_detection")
+    if fast_mqtt is not None:
+        try:
+            await fast_mqtt.mqtt_startup()
+            app.state.mqtt_ready = True
+            print("MQTT connected")
+        except Exception as exc:
+            print(f"MQTT unavailable ({exc}); running without MQTT")
+    else:
+        print("MQTT disabled — HTTP-only mode")
 
-    return {"status": "stored"}
+    _risk_task = asyncio.create_task(risk_polling_loop())
+    yield
+
+    if _risk_task is not None:
+        _risk_task.cancel()
+        try:
+            await _risk_task
+        except asyncio.CancelledError:
+            pass
+    if getattr(app.state, "mqtt_ready", False) and fast_mqtt is not None:
+        try:
+            await fast_mqtt.mqtt_shutdown()
+        except Exception:
+            pass
+
+
+app = FastAPI(title="Safety System Backend", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ── MQTT handlers (only when MQTT is available) ───────────────────────────
+if fast_mqtt is not None:
+    @fast_mqtt.on_connect()
+    def on_mqtt_connect(client, flags, rc, properties):
+        client.subscribe(TOPIC_SENSOR_DATA)
+        print(f"MQTT subscribed to {TOPIC_SENSOR_DATA}")
+
+    @fast_mqtt.on_message()
+    async def on_mqtt_message(client, topic, payload, qos, properties):
+        if topic != TOPIC_SENSOR_DATA:
+            return
+        try:
+            data = json.loads(payload.decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            print("Failed to parse MQTT payload:", payload)
+            return
+        await store_sensor_reading(data, source="mqtt_sensor")
+
+
+# ── REST endpoints ────────────────────────────────────────────────────────
+@app.get("/")
+async def root():
+    return {"status": "ok", "service": "safety-system-backend"}
 
 
 @app.post("/sensors")
 async def post_sensor(reading: SensorIn):
-    """
-    HTTP stand-in for ESP32 MQTT publishes (used by simulate_sensors.py --http
-    when Mosquitto isn't installed). Same DB + LSTM path as MQTT.
-    """
     await store_sensor_reading(reading.model_dump(), source="http_sensor")
+    return {"status": "stored"}
+
+
+@app.post("/detections")
+async def post_detection(detection: DetectionIn):
+    received_at = datetime.utcnow().isoformat()
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO detections (violation_type, confidence, received_at) VALUES (?, ?, ?)",
+        (detection.violation_type, detection.confidence, received_at),
+    )
+    conn.commit()
+    conn.close()
+
+    await ws_manager.broadcast({
+        "type": "detection",
+        "data": {
+            "violation_type": detection.violation_type,
+            "confidence":     detection.confidence,
+            "received_at":    received_at,
+        }
+    })
+
+    if detection.violation_type == "fall" and detection.confidence > 0.5:
+        await evaluate_risk_and_maybe_alert(source="fall_detection")
+
     return {"status": "stored"}
 
 
@@ -333,7 +407,6 @@ async def get_latest_sensor_reading():
 
 @app.get("/sensors/recent", response_model=list[SensorReadingOut])
 async def get_recent_sensor_readings(limit: int = 10):
-    """Needed by LSTM: SEQ_LEN time-steps of gas/temp/humidity history."""
     conn = get_db()
     rows = conn.execute(
         "SELECT * FROM sensor_readings ORDER BY id DESC LIMIT ?", (limit,)
@@ -364,7 +437,6 @@ async def get_alerts(limit: int = 20):
 
 @app.get("/risk/latest", response_model=RiskOut)
 async def get_latest_risk():
-    """On-demand LSTM risk score from current DB windows."""
     try:
         score, n_s, n_d = await asyncio.to_thread(compute_risk_score)
     except Exception as exc:
@@ -377,6 +449,53 @@ async def get_latest_risk():
     )
 
 
-@app.get("/")
-async def root():
-    return {"status": "ok", "service": "safety-system-backend"}
+@app.post("/admin/clear")
+async def admin_clear():
+    conn = get_db()
+    conn.executescript("""
+        DELETE FROM sensor_readings;
+        DELETE FROM detections;
+        DELETE FROM alerts;
+    """)
+    conn.commit()
+    conn.close()
+    return {"status": "cleared"}
+
+
+# ── WebSocket ─────────────────────────────────────────────────────────────
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await ws_manager.connect(websocket)
+    try:
+        conn = get_db()
+        latest_sensor = conn.execute(
+            "SELECT * FROM sensor_readings ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        recent_alerts = conn.execute(
+            "SELECT * FROM alerts ORDER BY id DESC LIMIT 10"
+        ).fetchall()
+        recent_detections = conn.execute(
+            "SELECT * FROM detections ORDER BY id DESC LIMIT 20"
+        ).fetchall()
+        conn.close()
+
+        await websocket.send_text(json.dumps({
+            "type": "snapshot",
+            "data": {
+                "sensor":     dict(latest_sensor) if latest_sensor else None,
+                "alerts":     [dict(r) for r in recent_alerts],
+                "detections": [dict(r) for r in recent_detections],
+            }
+        }))
+
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await websocket.send_text(json.dumps({"type": "ping"}))
+            except Exception:
+                break
+
+    except WebSocketDisconnect:
+        pass
+    finally:
+        ws_manager.disconnect(websocket)

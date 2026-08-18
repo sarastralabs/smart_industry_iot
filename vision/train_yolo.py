@@ -1,15 +1,3 @@
-"""
-YOLOv8 training script for PPE / hazard detection.
-
-Merged dataset classes (from vision/dataset/data.yaml):
-  Excavator, Gloves, Hardhat, Ladder, Mask, NO-Hardhat, NO-Mask,
-  NO-Safety Vest, Person, SUV, Safety Cone, Safety Vest, bus,
-  dump truck, fire hydrant, machinery, mini-van, sedan, semi,
-  trailer, truck and trailer, truck, van, vehicle, wheel loader,
-  Fall-Detected
-
-Install: pip install ultralytics requests
-"""
 
 from ultralytics import YOLO
 

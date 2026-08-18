@@ -1,0 +1,170 @@
+{
+  "version": 1,
+  "author": "Smart Industry IoT Safety System",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "wokwi-esp32-devkit-v1",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-dht22",
+      "id": "dht22",
+      "top": -48,
+      "left": 268.8,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-gas-sensor",
+      "id": "gas1",
+      "top": 48,
+      "left": 268.8,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "buzzer1",
+      "top": 144,
+      "left": 268.8,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led-red",
+      "top": 240,
+      "left": 268.8,
+      "attrs": {
+        "color": "red"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led-green",
+      "top": 288,
+      "left": 268.8,
+      "attrs": {
+        "color": "green"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r1",
+      "top": 249.6,
+      "left": 201.6,
+      "attrs": {
+        "value": "220"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r2",
+      "top": 297.6,
+      "left": 201.6,
+      "attrs": {
+        "value": "220"
+      }
+    }
+  ],
+  "connections": [
+    [
+      "esp:TX0",
+      "$serialMonitor:RX",
+      "",
+      []
+    ],
+    [
+      "esp:RX0",
+      "$serialMonitor:TX",
+      "",
+      []
+    ],
+    [
+      "esp:GND.1",
+      "dht22:GND",
+      "black",
+      []
+    ],
+    [
+      "esp:3V3",
+      "dht22:VCC",
+      "red",
+      []
+    ],
+    [
+      "esp:D4",
+      "dht22:SDA",
+      "green",
+      []
+    ],
+    [
+      "esp:A0",
+      "gas1:AO",
+      "yellow",
+      []
+    ],
+    [
+      "esp:3V3",
+      "gas1:VCC",
+      "red",
+      []
+    ],
+    [
+      "esp:GND.2",
+      "gas1:GND",
+      "black",
+      []
+    ],
+    [
+      "esp:D5",
+      "buzzer1:1",
+      "orange",
+      []
+    ],
+    [
+      "esp:GND.3",
+      "buzzer1:2",
+      "black",
+      []
+    ],
+    [
+      "esp:D2",
+      "r1:1",
+      "purple",
+      []
+    ],
+    [
+      "r1:2",
+      "led-red:A",
+      "red",
+      []
+    ],
+    [
+      "led-red:C",
+      "esp:GND.4",
+      "black",
+      []
+    ],
+    [
+      "esp:D15",
+      "r2:1",
+      "blue",
+      []
+    ],
+    [
+      "r2:2",
+      "led-green:A",
+      "green",
+      []
+    ],
+    [
+      "led-green:C",
+      "esp:GND.5",
+      "black",
+      []
+    ]
+  ],
+  "dependencies": {}
+}

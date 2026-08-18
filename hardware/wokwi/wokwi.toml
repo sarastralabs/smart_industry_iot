@@ -1,0 +1,14 @@
+[wokwi]
+version = 1
+firmware = "../.pio/build/esp32dev/firmware.bin"
+elf = "../.pio/build/esp32dev/firmware.elf"
+
+# WiFi simulation settings
+[[wokwi.wifi]]
+ssid = "Wokwi-GUEST"
+password = ""
+show-password = false
+
+# Serial monitor settings
+[wokwi.serial-monitor]
+baud-rate = 115200
