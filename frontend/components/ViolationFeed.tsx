@@ -1,6 +1,7 @@
 "use client";
 import { HardHat, Shirt, VenetianMask, UserRound, TriangleAlert, MapPinOff } from "lucide-react";
 import type { Detection } from "@/lib/types";
+import { API_BASE } from "@/lib/constants";
 
 function fmt(iso: string) {
   return new Date(iso.endsWith("Z") ? iso : iso + "Z")
@@ -53,19 +54,36 @@ export function ViolationFeed({ detections }: { detections: Detection[] }) {
           </div>
         ) : detections.slice(0, 30).map((d, i) => {
           const m = VMAP[d.violation_type] || FALLBACK;
+          const img = d.image_url
+            ? (d.image_url.startsWith("http") ? d.image_url : `${API_BASE}${d.image_url}`)
+            : null;
           return (
             <div key={i} className="animate-slide-up" style={{
               background: m.bg, border: `1px solid ${m.border}`,
               borderRadius: 12, padding: "10px 14px",
               display: "flex", alignItems: "center", gap: 12,
             }}>
-              <div style={{
-                width: 34, height: 34, borderRadius: 9,
-                background: "#fff", border: `1px solid ${m.border}`,
-                display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
-              }}>
-                <m.Icon size={17} color={m.color} strokeWidth={2} />
-              </div>
+              {img ? (
+                <a href={img} target="_blank" rel="noreferrer" style={{ flexShrink: 0 }}>
+                  <img
+                    src={img}
+                    alt={m.label}
+                    style={{
+                      width: 64, height: 48, objectFit: "cover",
+                      borderRadius: 8, border: `1px solid ${m.border}`,
+                      background: "#fff",
+                    }}
+                  />
+                </a>
+              ) : (
+                <div style={{
+                  width: 34, height: 34, borderRadius: 9,
+                  background: "#fff", border: `1px solid ${m.border}`,
+                  display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+                }}>
+                  <m.Icon size={17} color={m.color} strokeWidth={2} />
+                </div>
+              )}
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 13, fontWeight: 600, color: "#0f172a" }}>{m.label}</div>
                 <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 2 }}>

@@ -9,7 +9,6 @@ Real-time safety monitoring dashboard built with Next.js 16, React 19, TypeScrip
 - **Risk assessment gauge** with LSTM-powered scoring
 - **Violation detection feed** with live updates
 - **Alert log** with severity indicators
-- **Simulation controls** for testing without hardware
 - **Responsive design** optimized for monitoring screens
 
 ## Quick Start
@@ -55,8 +54,7 @@ frontend/
 │   ├── RiskGauge.tsx    # Canvas-based risk gauge
 │   ├── SensorChart.tsx  # Line chart for sensor history
 │   ├── ViolationFeed.tsx # Live detection feed
-│   ├── AlertLog.tsx     # Alert history
-│   └── SimulationPanel.tsx # Testing controls
+│   └── AlertLog.tsx     # Alert history
 ├── lib/
 │   ├── types.ts         # TypeScript interfaces
 │   ├── constants.ts     # Configuration constants

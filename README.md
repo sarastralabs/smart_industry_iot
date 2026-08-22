@@ -8,8 +8,7 @@ A comprehensive AI-powered safety monitoring system that combines computer visio
 - **Environmental Monitoring**: Gas, temperature, and humidity sensors with MQTT communication
 - **AI Risk Prediction**: LSTM-based model that predicts safety risks by analyzing sensor data and violation patterns
 - **Modern Web Dashboard**: Next.js-powered real-time monitoring interface with live charts and alerts
-- **Hardware Simulation**: Complete software simulation of ESP32 and sensors for development and testing
-- **Plug-and-Play Setup**: Automated installation and configuration scripts
+- **Real hardware**: ESP32 sensors + DroidCam phone camera
 
 ## 🚀 Quick Start
 
@@ -18,7 +17,7 @@ A comprehensive AI-powered safety monitoring system that combines computer visio
 - **Python 3.8+**
 - **Node.js 18+**
 - **Git** (to clone the repository)
-- **Webcam** (optional, virtual camera available)
+- **DroidCam** (phone as webcam) + optional ESP32 sensors
 
 ### 2. Installation & Setup
 
@@ -39,41 +38,16 @@ cd ..
 ### 3. Start the System
 
 ```bash
-# Start everything (Next.js dashboard at localhost:3000)
+# Start backend + DroidCam vision + dashboard
 python run.py
 
-# With real hardware simulation (instead of Python data generator)
-python run.py --hardware-sim
-
-# With specific scenarios
-python run.py --scenario risky --vision-scenario fall
-
-# Skip AI model training (faster startup)
+# Skip LSTM training check if risk_lstm.pt already exists
 python run.py --skip-train
 ```
 
-### 4. Hardware Simulation Options
+Full new-PC walkthrough: **[SETUP.md](SETUP.md)**
 
-For **real hardware simulation** (like Proteus), run the setup wizard:
-
-```bash
-python setup_hardware_sim.py
-```
-
-**Available simulators:**
-- **🌐 Wokwi**: Online ESP32 circuit simulator (easiest)
-- **🔧 Proteus**: Professional circuit design software (most accurate)  
-- **⚡ PlatformIO**: Advanced embedded development platform
-- **📱 Arduino IDE**: Simple ESP32 programming environment
-
-**Real hardware features:**
-- Actual ESP32 microcontroller simulation
-- MQ-2 gas sensor + DHT22 temp/humidity sensor
-- WiFi/MQTT communication with backend
-- LED indicators + buzzer alerts
-- Interactive sensor controls (gas levels, temperature)
-
-### 5. Access the Dashboard
+### 4. Access the Dashboard
 
 Once started, open your browser to:
 
@@ -82,20 +56,6 @@ Once started, open your browser to:
 - **📖 API Documentation**: http://localhost:8000/docs
 
 The browser opens automatically. Use `Ctrl+C` to stop everything.
-
-## 🎮 Interactive Mode
-
-Run the system controller in interactive mode for real-time control:
-
-```bash
-python system_controller.py --interactive
-```
-
-Available commands:
-- `status` - Show system status
-- `scenario risky` - Change sensor simulation scenario
-- `restart backend` - Restart specific component
-- `stop` - Stop all components
 
 ## 📊 System Components
 
@@ -106,46 +66,22 @@ Available commands:
 - SQLite database for sensor readings, detections, and alerts
 
 ### Vision System (YOLOv8)
-- Real-time PPE detection via webcam
-- 26 safety-related object classes
-- Automatic violation reporting to backend
-- Virtual camera mode for testing
+- Real-time PPE detection via DroidCam
+- Helmet / vest / mask / fall classes
+- Automatic violation reporting to backend (with snapshots)
 
-### Hardware Simulation
-- ESP32 + sensor simulation
-- Multiple safety scenarios (normal, risky, gas leak, emergency)
-- MQTT and HTTP communication modes
-- Realistic sensor value generation
+### ESP32 Hardware
+- MQ-2 gas + DHT11 temp/humidity
+- HTTP POST to `/sensors` every 3 seconds
+- Firmware: `hardware/esp32_firmware/esp32_firmware.ino`
 
 ### Next.js Dashboard
 - Real-time sensor data visualization with Recharts
 - Live risk assessment gauge
 - Alert and detection history
 - System status monitoring
-- Interactive simulation controls
 
 ## 🔧 Configuration
-
-### Sensor Scenarios
-
-Switch between different simulation scenarios:
-
-```bash
-# Normal operations
-python hardware_simulator.py --scenario normal
-
-# Gradually increasing risk
-python hardware_simulator.py --scenario risky
-
-# Gas leak emergency
-python hardware_simulator.py --scenario gas_leak
-
-# High temperature conditions
-python hardware_simulator.py --scenario high_temp
-
-# Combined hazards
-python hardware_simulator.py --scenario emergency
-```
 
 ### Vision Settings
 
@@ -211,9 +147,8 @@ python -m uvicorn backend_main:app --port 8001
 ```
 
 **No camera detected:**
-- The system automatically falls back to virtual camera mode
-- Check camera permissions and drivers
-- Try different camera IDs: `cv2.VideoCapture(1)` instead of `cv2.VideoCapture(0)`
+- Open DroidCam Client and confirm the phone picture is visible
+- The app uses the **DroidCam Video** virtual webcam (not a laptop camera)
 
 **MQTT connection fails:**
 - System automatically falls back to HTTP-only mode
@@ -232,10 +167,6 @@ Enable debug logging:
 # Backend with debug output
 cd backend
 python -m uvicorn backend_main:app --reload --log-level debug
-
-# Sensor simulator with verbose output
-cd iot
-python hardware_simulator.py --scenario risky --interval 1
 ```
 
 ## 🔧 Development
@@ -244,21 +175,20 @@ python hardware_simulator.py --scenario risky --interval 1
 ```
 smart_industry_iot/
 ├── backend/              # FastAPI backend
-├── vision/               # AI models and training
-├── iot/                  # Hardware simulation
+├── vision/               # YOLO + LSTM
+├── hardware/             # ESP32 firmware
 ├── frontend/             # Next.js dashboard
 ├── docs/                 # Documentation
-├── system_controller.py  # System orchestrator
+├── SETUP.md              # New-PC setup guide
 ├── run.py                # Single-command launcher
 └── requirements.txt      # Python dependencies
 ```
 
 ### Adding New Features
 
-1. **New Sensor Type**: Modify `hardware_simulator.py` to add sensor data
-2. **New Detection Class**: Update YOLO model and retrain
-3. **Custom Risk Logic**: Edit LSTM model in `vision/train_risk_lstm.py`
-4. **Dashboard Widgets**: Add to `dashboard/index.html` and `dashboard.js`
+1. **New sensor field**: Update ESP32 firmware + backend `/sensors` + dashboard KPI
+2. **New detection class**: Update YOLO model and retrain
+3. **Custom risk logic**: Edit LSTM model in `vision/train_risk_lstm.py`
 
 ### Testing
 

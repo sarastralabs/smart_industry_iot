@@ -12,6 +12,7 @@ export interface Detection {
   violation_type: ViolationType;
   confidence: number;
   received_at: string;
+  image_url?: string | null;
 }
 
 export interface Alert {
@@ -39,9 +40,11 @@ export type ViolationType =
 // ── WebSocket message shapes ─────────────────────────────────────────────
 
 export type WsMessage =
-  | { type: "snapshot"; data: { sensor: SensorReading | null; alerts: Alert[]; detections: Detection[] } }
+  | { type: "snapshot"; data: { sensor: SensorReading | null; alerts: Alert[]; detections: Detection[]; vision_online?: boolean; sensors_online?: boolean } }
   | { type: "sensor";    data: SensorReading }
   | { type: "detection"; data: Detection }
   | { type: "alert";     data: Alert }
   | { type: "risk";      data: RiskData & { source: string } }
+  | { type: "status";    data: { vision_online: boolean; sensors_online: boolean } }
+  | { type: "cleanup";   data: { older_than_seconds: number } }
   | { type: "ping" };

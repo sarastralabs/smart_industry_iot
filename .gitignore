@@ -1,0 +1,17 @@
+# Detection snapshots (saved at runtime, expired after 3 minutes)
+backend/captures/*
+!backend/captures/.gitkeep
+
+# Local SQLite database
+backend/*.db
+backend/*.db-journal
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets
+.env
+.env.*

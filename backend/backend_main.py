@@ -9,13 +9,15 @@ import asyncio
 import json
 import sqlite3
 import sys
+import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # fastapi-mqtt is optional — system works fine without an MQTT broker
@@ -34,6 +36,7 @@ TOPIC_SENSOR_DATA = "factory/sensors/node1"
 TOPIC_ALERT = "factory/alerts/node1"
 
 DB_PATH = "safety_system.db"
+CAPTURES_DIR = Path(__file__).resolve().parent / "captures"
 
 RISK_SCORE_ALERT_THRESHOLD = 0.7
 RISK_POLL_SECONDS = 15
@@ -51,6 +54,12 @@ if _MQTT_ENABLED:
 
 _risk_model = None
 _risk_task: Optional[asyncio.Task] = None
+_cleanup_task: Optional[asyncio.Task] = None
+_last_vision_heartbeat = 0.0
+
+VISION_ONLINE_SECONDS = 12
+SENSOR_ONLINE_SECONDS = 10
+DATA_TTL_SECONDS = 180  # drop stored rows after 3 minutes
 
 
 # ── WebSocket manager ─────────────────────────────────────────────────────
@@ -89,6 +98,7 @@ def get_db():
 
 
 def init_db():
+    CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
     conn = get_db()
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS sensor_readings (
@@ -112,6 +122,9 @@ def init_db():
             triggered_at TEXT
         );
     """)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(detections)").fetchall()]
+    if "image_url" not in cols:
+        conn.execute("ALTER TABLE detections ADD COLUMN image_url TEXT")
     conn.commit()
     conn.close()
 
@@ -120,6 +133,7 @@ def init_db():
 class DetectionIn(BaseModel):
     violation_type: str
     confidence: float
+    image_url: Optional[str] = None
 
 
 class SensorIn(BaseModel):
@@ -142,6 +156,7 @@ class DetectionOut(BaseModel):
     violation_type: str
     confidence: float
     received_at: str
+    image_url: Optional[str] = None
 
 
 class AlertOut(BaseModel):
@@ -155,6 +170,36 @@ class RiskOut(BaseModel):
     alert: bool
     n_sensors: int
     n_detections: int
+
+
+class VisionHeartbeatIn(BaseModel):
+    camera_index: Optional[int] = None
+
+
+def _sensors_online() -> bool:
+    conn = get_db()
+    row = conn.execute(
+        "SELECT received_at FROM sensor_readings ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    conn.close()
+    if row is None:
+        return False
+    try:
+        age = (datetime.utcnow() - datetime.fromisoformat(row["received_at"])).total_seconds()
+        return age < SENSOR_ONLINE_SECONDS
+    except Exception:
+        return False
+
+
+def _vision_online() -> bool:
+    return (time.time() - _last_vision_heartbeat) < VISION_ONLINE_SECONDS
+
+
+def connection_status() -> dict:
+    return {
+        "vision_online":  _vision_online(),
+        "sensors_online": _sensors_online(),
+    }
 
 
 # ── LSTM helpers ──────────────────────────────────────────────────────────
@@ -291,10 +336,73 @@ async def trigger_alert(reason: str, risk_score: float):
     })
 
 
+def _purge_old_data() -> int:
+    cutoff = (datetime.utcnow() - timedelta(seconds=DATA_TTL_SECONDS)).isoformat()
+    conn = get_db()
+    images = [
+        r["image_url"]
+        for r in conn.execute(
+            "SELECT image_url FROM detections WHERE received_at < ? AND image_url IS NOT NULL",
+            (cutoff,),
+        ).fetchall()
+    ]
+    cur = conn.cursor()
+    cur.execute("DELETE FROM sensor_readings WHERE received_at < ?", (cutoff,))
+    n_sensors = cur.rowcount
+    cur.execute("DELETE FROM detections WHERE received_at < ?", (cutoff,))
+    n_dets = cur.rowcount
+    cur.execute("DELETE FROM alerts WHERE triggered_at < ?", (cutoff,))
+    n_alerts = cur.rowcount
+    conn.commit()
+    conn.close()
+
+    removed = 0
+    for url in images:
+        name = Path(str(url)).name
+        path = CAPTURES_DIR / name
+        try:
+            if path.is_file():
+                path.unlink()
+                removed += 1
+        except OSError:
+            pass
+
+    # leftover files older than TTL
+    try:
+        now = time.time()
+        for f in CAPTURES_DIR.glob("*.jpg"):
+            if now - f.stat().st_mtime > DATA_TTL_SECONDS:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    total = n_sensors + n_dets + n_alerts
+    if total:
+        print(
+            f"TTL cleanup: deleted sensors={n_sensors}, detections={n_dets}, "
+            f"alerts={n_alerts}, snapshots={removed} (older than {DATA_TTL_SECONDS}s)"
+        )
+    return total
+
+
+async def data_ttl_loop():
+    while True:
+        await asyncio.sleep(15)
+        try:
+            deleted = await asyncio.to_thread(_purge_old_data)
+            if deleted:
+                await ws_manager.broadcast({
+                    "type": "cleanup",
+                    "data": {"older_than_seconds": DATA_TTL_SECONDS},
+                })
+        except Exception as exc:
+            print(f"TTL cleanup skipped: {exc}")
+
+
 # ── App lifecycle ─────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _risk_task
+    global _risk_task, _cleanup_task
     init_db()
     load_risk_model()
     app.state.mqtt_ready = False
@@ -310,14 +418,16 @@ async def lifespan(app: FastAPI):
         print("MQTT disabled — HTTP-only mode")
 
     _risk_task = asyncio.create_task(risk_polling_loop())
+    _cleanup_task = asyncio.create_task(data_ttl_loop())
     yield
 
-    if _risk_task is not None:
-        _risk_task.cancel()
-        try:
-            await _risk_task
-        except asyncio.CancelledError:
-            pass
+    for task in (_risk_task, _cleanup_task):
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
     if getattr(app.state, "mqtt_ready", False) and fast_mqtt is not None:
         try:
             await fast_mqtt.mqtt_shutdown()
@@ -334,6 +444,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/captures", StaticFiles(directory=str(CAPTURES_DIR)), name="captures")
 
 
 # ── MQTT handlers (only when MQTT is available) ───────────────────────────
@@ -361,6 +474,14 @@ async def root():
     return {"status": "ok", "service": "safety-system-backend"}
 
 
+@app.post("/vision/heartbeat")
+async def vision_heartbeat(body: VisionHeartbeatIn = VisionHeartbeatIn()):
+    global _last_vision_heartbeat
+    _last_vision_heartbeat = time.time()
+    await ws_manager.broadcast({"type": "status", "data": connection_status()})
+    return {"status": "ok"}
+
+
 @app.post("/sensors")
 async def post_sensor(reading: SensorIn):
     await store_sensor_reading(reading.model_dump(), source="http_sensor")
@@ -372,8 +493,8 @@ async def post_detection(detection: DetectionIn):
     received_at = datetime.utcnow().isoformat()
     conn = get_db()
     conn.execute(
-        "INSERT INTO detections (violation_type, confidence, received_at) VALUES (?, ?, ?)",
-        (detection.violation_type, detection.confidence, received_at),
+        "INSERT INTO detections (violation_type, confidence, received_at, image_url) VALUES (?, ?, ?, ?)",
+        (detection.violation_type, detection.confidence, received_at, detection.image_url),
     )
     conn.commit()
     conn.close()
@@ -384,6 +505,7 @@ async def post_detection(detection: DetectionIn):
             "violation_type": detection.violation_type,
             "confidence":     detection.confidence,
             "received_at":    received_at,
+            "image_url":      detection.image_url,
         }
     })
 
@@ -471,27 +593,25 @@ async def websocket_endpoint(websocket: WebSocket):
         latest_sensor = conn.execute(
             "SELECT * FROM sensor_readings ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        recent_alerts = conn.execute(
-            "SELECT * FROM alerts ORDER BY id DESC LIMIT 10"
-        ).fetchall()
-        recent_detections = conn.execute(
-            "SELECT * FROM detections ORDER BY id DESC LIMIT 20"
-        ).fetchall()
         conn.close()
 
         await websocket.send_text(json.dumps({
             "type": "snapshot",
             "data": {
-                "sensor":     dict(latest_sensor) if latest_sensor else None,
-                "alerts":     [dict(r) for r in recent_alerts],
-                "detections": [dict(r) for r in recent_detections],
+                "sensor":         dict(latest_sensor) if latest_sensor else None,
+                "alerts":         [],
+                "detections":     [],
+                **connection_status(),
             }
         }))
 
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(5)
             try:
-                await websocket.send_text(json.dumps({"type": "ping"}))
+                await websocket.send_text(json.dumps({
+                    "type": "status",
+                    "data": connection_status(),
+                }))
             except Exception:
                 break
 
