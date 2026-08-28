@@ -39,6 +39,9 @@ DB_PATH = "safety_system.db"
 CAPTURES_DIR = Path(__file__).resolve().parent / "captures"
 
 RISK_SCORE_ALERT_THRESHOLD = 0.7
+GAS_ALERT_PPM = 580          # absolute MQ-2 ppm that counts as a spike
+GAS_SPIKE_DELTA = 80         # ppm jump vs recent average
+ALERT_COOLDOWN_SECONDS = 15  # avoid flooding the dashboard on every 3s POST
 RISK_POLL_SECONDS = 15
 
 VISION_DIR = Path(__file__).resolve().parent.parent / "vision"
@@ -56,6 +59,7 @@ _risk_model = None
 _risk_task: Optional[asyncio.Task] = None
 _cleanup_task: Optional[asyncio.Task] = None
 _last_vision_heartbeat = 0.0
+_last_alert_at = 0.0
 
 VISION_ONLINE_SECONDS = 12
 SENSOR_ONLINE_SECONDS = 10
@@ -248,28 +252,66 @@ def compute_risk_score() -> tuple[float, int, int]:
     return score, len(sensors), len(detections)
 
 
-async def evaluate_risk_and_maybe_alert(source: str = "periodic"):
+def gas_is_elevated(gas_raw: Optional[int]) -> bool:
+    """True if this reading is a high ppm level or a sudden jump vs recent air."""
+    if gas_raw is None:
+        return False
+    if gas_raw >= GAS_ALERT_PPM:
+        return True
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT gas_raw FROM sensor_readings ORDER BY id DESC LIMIT 6"
+    ).fetchall()
+    conn.close()
+    prior = [r["gas_raw"] for r in rows[1:] if r["gas_raw"] is not None]
+    if len(prior) < 3:
+        return False
+    avg = sum(prior) / len(prior)
+    return gas_raw >= avg + GAS_SPIKE_DELTA
+
+
+async def evaluate_risk_and_maybe_alert(source: str = "periodic", gas_raw: Optional[int] = None):
+    score = None
+    n_s = 0
+    n_d = 0
     try:
         score, n_s, n_d = await asyncio.to_thread(compute_risk_score)
+        print(f"LSTM risk={score:.3f} (sensors={n_s}, detections={n_d}, source={source})")
+        await ws_manager.broadcast({
+            "type": "risk",
+            "data": {
+                "risk_score":   score,
+                "alert":        score > RISK_SCORE_ALERT_THRESHOLD,
+                "n_sensors":    n_s,
+                "n_detections": n_d,
+                "source":       source,
+            }
+        })
     except Exception as exc:
         print(f"Risk evaluation skipped: {exc}")
-        return None
 
-    print(f"LSTM risk={score:.3f} (sensors={n_s}, detections={n_d}, source={source})")
-    await ws_manager.broadcast({
-        "type": "risk",
-        "data": {
-            "risk_score":   score,
-            "alert":        score > RISK_SCORE_ALERT_THRESHOLD,
-            "n_sensors":    n_s,
-            "n_detections": n_d,
-            "source":       source,
-        }
-    })
+    gas_alert = gas_is_elevated(gas_raw)
+    risk_alert = score is not None and score > RISK_SCORE_ALERT_THRESHOLD
+    should_alert = gas_alert or risk_alert
 
-    if score > RISK_SCORE_ALERT_THRESHOLD:
-        await trigger_alert(reason=f"lstm risk {score:.2f} ({source})", risk_score=score)
-    return score
+    if should_alert:
+        parts = []
+        if gas_alert:
+            parts.append(f"gas {gas_raw} ppm")
+        if risk_alert:
+            parts.append(f"lstm risk {score:.2f}")
+        await trigger_alert(
+            reason=f"{' + '.join(parts)} ({source})",
+            risk_score=float(score or 0.0),
+        )
+
+    return {
+        "alert":      should_alert,
+        "risk_score": score,
+        "gas_alert":  gas_alert,
+        "n_sensors":  n_s,
+        "n_detections": n_d,
+    }
 
 
 async def risk_polling_loop():
@@ -307,10 +349,15 @@ async def store_sensor_reading(data: dict, source: str = "http_sensor"):
             "received_at":   received_at,
         }
     })
-    await evaluate_risk_and_maybe_alert(source=source)
+    return await evaluate_risk_and_maybe_alert(source=source, gas_raw=data.get("gas_raw"))
 
 
 async def trigger_alert(reason: str, risk_score: float):
+    global _last_alert_at
+    now = time.time()
+    if now - _last_alert_at < ALERT_COOLDOWN_SECONDS:
+        return
+    _last_alert_at = now
     conn = get_db()
     conn.execute(
         "INSERT INTO alerts (reason, risk_score, triggered_at) VALUES (?, ?, ?)",
@@ -484,8 +531,13 @@ async def vision_heartbeat(body: VisionHeartbeatIn = VisionHeartbeatIn()):
 
 @app.post("/sensors")
 async def post_sensor(reading: SensorIn):
-    await store_sensor_reading(reading.model_dump(), source="http_sensor")
-    return {"status": "stored"}
+    result = await store_sensor_reading(reading.model_dump(), source="http_sensor") or {}
+    return {
+        "status":     "stored",
+        "alert":      bool(result.get("alert")),
+        "gas_alert":  bool(result.get("gas_alert")),
+        "risk_score": result.get("risk_score"),
+    }
 
 
 @app.post("/detections")

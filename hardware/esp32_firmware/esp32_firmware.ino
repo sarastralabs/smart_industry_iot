@@ -13,9 +13,8 @@
 
   What it does:
     - Every 3s: reads MQ-2 + DHT11, POSTs to backend /sensors
-    - Backend response: if JSON contains "alert":true → buzz + red LED
-    - Green LED on = system healthy
-    - Red LED on   = alert active
+    - Red LED + buzzer ON while gas spikes OR backend risk is high
+    - Green LED ON when there is no hazard (Wi-Fi connected, safe)
   ============================================================
 */
 
@@ -25,11 +24,11 @@
 #include <DHT.h>
 
 // ── WiFi credentials ─────────────────────────────────────────
-#define WIFI_SSID     "Pixel_1878"       // ← change this
-#define WIFI_PASSWORD "Nishan@03"   // ← change this
+#define WIFI_SSID     "vivo#V29e#29"       // ← change this
+#define WIFI_PASSWORD "87975545"   // ← change this
 
 // ── Backend URL (your PC's IP) ───────────────────────────────
-#define BACKEND_IP   "192.168.1.11"
+#define BACKEND_IP   "172.20.16.1"
 #define BACKEND_PORT 8000
 #define SENSOR_URL   "http://" BACKEND_IP ":" STR(BACKEND_PORT) "/sensors"
 #define STR(x)       XSTR(x)
@@ -45,7 +44,6 @@
 
 // ── Timing ───────────────────────────────────────────────────
 #define SENSOR_INTERVAL_MS   3000   // send sensor data every 3s
-#define ALERT_DURATION_MS    5000   // buzz/red LED for 5s on alert
 #define WIFI_RETRY_DELAY_MS  500
 #define WIFI_TIMEOUT_MS     15000
 
@@ -55,13 +53,13 @@
 // Calibrate ro_clean_air by running in clean air and noting stable ADC value
 #define MQ2_RL_VALUE     5.0   // kΩ load resistor on your MQ-2 module
 #define MQ2_CLEAN_ADC  1500    // typical ADC reading in clean air — adjust after testing
+#define GAS_ALERT_PPM   580    // red + buzzer when gas_raw reaches this
 
 // ─────────────────────────────────────────────────────────────
 
 DHT dht(DHT_PIN, DHT_TYPE);
 
 unsigned long lastSendTime    = 0;
-unsigned long alertStartTime  = 0;
 bool          alertActive     = false;
 
 // ══════════════════════════════════════════════════════════════
@@ -107,11 +105,6 @@ void loop() {
     sendSensorData();
   }
 
-  // Auto-stop alert after ALERT_DURATION_MS
-  if (alertActive && (millis() - alertStartTime >= ALERT_DURATION_MS)) {
-    stopAlert();
-  }
-
   delay(50);
 }
 
@@ -140,7 +133,9 @@ void connectWiFi() {
   Serial.println(" connected!");
   Serial.printf("[WiFi] IP: %s\n", WiFi.localIP().toString().c_str());
   Serial.printf("[WiFi] Signal: %d dBm\n", WiFi.RSSI());
-  digitalWrite(LED_GREEN_PIN, HIGH);   // Green = connected
+  if (!alertActive) {
+    digitalWrite(LED_GREEN_PIN, HIGH);   // Green = connected and safe
+  }
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -187,14 +182,26 @@ float readHumidity() {
 // HTTP POST to backend
 // ══════════════════════════════════════════════════════════════
 void sendSensorData() {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[HTTP] No WiFi — skipping send");
-    return;
-  }
-
   int   gasRaw  = readMQ2();
   float temp    = readTemperature();
   float humid   = readHumidity();
+
+  bool gasDanger     = gasRaw >= GAS_ALERT_PPM;
+  bool backendAlert  = false;
+  bool gotBackend    = false;
+
+  // Alarm immediately on a local gas spike — do not wait for HTTP
+  if (gasDanger) {
+    setHazard(true);
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[HTTP] No WiFi — local gas check only");
+    setHazard(gasDanger);
+    Serial.printf("[Sensor] gas=%d ppm | temp=%.1f C | humidity=%.1f%% | hazard=%s\n\n",
+                  gasRaw, temp, humid, gasDanger ? "YES" : "no");
+    return;
+  }
 
   // Build JSON payload
   // Must match SensorIn model in backend_main.py:
@@ -221,20 +228,14 @@ void sendSensorData() {
 
   if (code == 200) {
     Serial.printf("[HTTP] 200 OK\n");
-
-    // Parse response — backend returns {"status":"stored"} normally
-    // If risk score just crossed threshold, backend may include alert flag
     String response = http.getString();
     Serial.printf("[HTTP] Response: %s\n", response.c_str());
 
     StaticJsonDocument<256> resp;
     DeserializationError err = deserializeJson(resp, response);
     if (!err) {
-      bool shouldAlert = resp["alert"] | false;
-      if (shouldAlert) {
-        Serial.println("[ALERT] Backend triggered alert!");
-        triggerAlert();
-      }
+      backendAlert = resp["alert"] | false;
+      gotBackend   = true;
     }
   } else {
     Serial.printf("[HTTP] Error: %d\n", code);
@@ -243,35 +244,36 @@ void sendSensorData() {
 
   http.end();
 
-  Serial.printf("[Sensor] gas=%d ppm | temp=%.1f C | humidity=%.1f%%\n\n",
-                gasRaw, temp, humid);
+  // Red + buzzer while gas is high OR backend risk is high.
+  // Green only when the latest reading is safe.
+  bool danger = gasDanger || (gotBackend && backendAlert);
+  setHazard(danger);
+
+  Serial.printf("[Sensor] gas=%d ppm | temp=%.1f C | humidity=%.1f%% | hazard=%s\n\n",
+                gasRaw, temp, humid, danger ? "YES" : "no");
 }
 
 // ══════════════════════════════════════════════════════════════
-// Alert (buzzer + red LED)
+// Hazard outputs: red + buzzer vs green
 // ══════════════════════════════════════════════════════════════
-void triggerAlert() {
-  alertActive    = true;
-  alertStartTime = millis();
-
-  digitalWrite(LED_GREEN_PIN, LOW);
-  digitalWrite(LED_RED_PIN,   HIGH);
-
-  // Alarm pattern: 5 short beeps
-  for (int i = 0; i < 5; i++) {
-    digitalWrite(BUZZER_PIN, HIGH); delay(200);
-    digitalWrite(BUZZER_PIN, LOW);  delay(150);
+void setHazard(bool danger) {
+  if (danger) {
+    if (!alertActive) {
+      Serial.println("[ALERT] Gas spike or high risk — red + buzzer ON");
+    }
+    alertActive = true;
+    digitalWrite(LED_GREEN_PIN, LOW);
+    digitalWrite(LED_RED_PIN,   HIGH);
+    digitalWrite(BUZZER_PIN,    HIGH);
+  } else {
+    if (alertActive) {
+      Serial.println("[ALERT] Cleared — green ON");
+    }
+    alertActive = false;
+    digitalWrite(LED_RED_PIN,   LOW);
+    digitalWrite(LED_GREEN_PIN, HIGH);
+    digitalWrite(BUZZER_PIN,    LOW);
   }
-
-  Serial.println("[ALERT] Buzzer done — LED stays red for 5s");
-}
-
-void stopAlert() {
-  alertActive = false;
-  digitalWrite(LED_RED_PIN,   LOW);
-  digitalWrite(LED_GREEN_PIN, HIGH);
-  digitalWrite(BUZZER_PIN,    LOW);
-  Serial.println("[ALERT] Alert cleared — back to normal");
 }
 
 // ══════════════════════════════════════════════════════════════
